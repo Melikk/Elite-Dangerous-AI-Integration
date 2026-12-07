@@ -1,0 +1,5 @@
+--find-links https://k2-fsa.github.io/sherpa/onnx/cpu.html
+numpy==1.26.4
+onnxruntime==1.20.1
+sherpa-onnx==1.10.29
+SpeechRecognition==3.10.4

@@ -1,0 +1,9 @@
+{
+  "guid": "0b4c435d-ffac-4309-be11-744062e02fe0",
+  "name": "COVAS:NEXT Plugin GigaAM STT",
+  "version": "0.1.0",
+  "author": "Melikk",
+  "repository": "https://github.com/Melikk/plugin-gigaam-stt",
+  "description": "Offline Russian and English speech recognition with GigaAM v4 on CPU.",
+  "entrypoint": "cn_plugin_gigaam_stt.py"
+}
