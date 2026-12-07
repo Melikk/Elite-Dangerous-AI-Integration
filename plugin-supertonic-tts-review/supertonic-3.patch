@@ -1,12 +1,12 @@
-From 7df3286bce463bac97100b7c7c20f2fbf10724de Mon Sep 17 00:00:00 2001
+From 6eba338dc1f4abfac98e8cde26cca0ad06d4ef83 Mon Sep 17 00:00:00 2001
 From: OpenAI Dot <noreply@openai.com>
 Date: Mon, 7 Dec 2026 12:54:21 +0600
 Subject: [PATCH] Upgrade the local TTS plugin to Supertonic 3
 
 ---
  .github/workflows/release.yml              |   7 -
- README.md                                  |  14 +-
- cn-plugin-supertonic-tts.py                | 295 ++++----------
+ README.md                                  |  15 +-
+ cn-plugin-supertonic-tts.py                | 323 ++++++---------
  manifest.json                              |   4 +-
  pack.ps1                                   |  66 ++--
  pack.sh                                    |  55 +--
@@ -18,7 +18,7 @@ Subject: [PATCH] Upgrade the local TTS plugin to Supertonic 3
  vendor/supertone_supertonic_py/LICENSE     |  21 -
  vendor/supertone_supertonic_py/__init__.py |   4 -
  vendor/supertone_supertonic_py/helper.py   | 433 ---------------------
- 14 files changed, 167 insertions(+), 876 deletions(-)
+ 14 files changed, 195 insertions(+), 877 deletions(-)
  delete mode 100644 scripts/download_supertonic2_models.ps1
  delete mode 100755 scripts/download_supertonic2_models.sh
  create mode 100644 scripts/download_supertonic3_models.py
@@ -28,7 +28,7 @@ Subject: [PATCH] Upgrade the local TTS plugin to Supertonic 3
  delete mode 100644 vendor/supertone_supertonic_py/helper.py
 
 diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
-index fffd4286..33e10aac 100644
+index fffd428..33e10aa 100644
 --- a/.github/workflows/release.yml
 +++ b/.github/workflows/release.yml
 @@ -21,9 +21,6 @@ jobs:
@@ -53,7 +53,7 @@ index fffd4286..33e10aac 100644
          run: ./pack.ps1
          shell: pwsh
 diff --git a/README.md b/README.md
-index 21dde127..a33b430c 100644
+index 21dde12..243d8f2 100644
 --- a/README.md
 +++ b/README.md
 @@ -4,9 +4,9 @@ Run TTS locally using Supertone Supertonic TTS models via ONNX Runtime.
@@ -68,7 +68,15 @@ index 21dde127..a33b430c 100644
  
  ### Voice Support
  The included model supports multiple voices:
-@@ -47,13 +47,9 @@ Follow the [COVAS:NEXT Plugin Development Guide](https://ratherrude.github.io/El
+@@ -18,6 +18,7 @@ The included model supports multiple voices:
+ - **Offline Synthesis**: No internet connection required.
+ - **High Quality**: Uses Supertone's Supertonic architecture.
+ - **Efficient**: Runs on CPU using ONNX Runtime.
++- **Quality Steps**: Set the number of synthesis steps in the provider settings (1–12, default 8). Lower values generate audio faster.
+ - **Number Handling**: Converts digits to spoken words (localized to the selected language) to avoid unstable pronunciation on raw numeric tokens.
+ 
+ ## Installation
+@@ -47,13 +48,9 @@ Follow the [COVAS:NEXT Plugin Development Guide](https://ratherrude.github.io/El
  ## Packaging
  Use the `./pack.ps1` or `./pack.sh` scripts to package the plugin and any Python dependencies in the `deps` folder.
  
@@ -84,7 +92,7 @@ index 21dde127..a33b430c 100644
  
  ## Releasing
  This project includes a GitHub Actions workflow that automatically creates releases. To create a new release:
-@@ -72,5 +68,5 @@ The workflow will automatically build the plugin using the pack script and creat
+@@ -72,5 +69,5 @@ The workflow will automatically build the plugin using the pack script and creat
  ## Acknowledgements
  
   - [COVAS:NEXT](https://github.com/RatherRude/Elite-Dangerous-AI-Integration)
@@ -92,7 +100,7 @@ index 21dde127..a33b430c 100644
 + - [Supertonic](https://huggingface.co/supertone-oss-archive/supertonic-3) - For the TTS model.
   - [ONNX Runtime](https://onnxruntime.ai/) - For the underlying inference engine.
 diff --git a/cn-plugin-supertonic-tts.py b/cn-plugin-supertonic-tts.py
-index a618c95f..48fcf0ab 100644
+index a618c95..b0295c1 100644
 --- a/cn-plugin-supertonic-tts.py
 +++ b/cn-plugin-supertonic-tts.py
 @@ -1,27 +1,29 @@
@@ -136,12 +144,14 @@ index a618c95f..48fcf0ab 100644
  from lib.PluginSettingDefinitions import (
      PluginSettings,
      ModelProviderDefinition,
-@@ -35,6 +37,12 @@ from lib.Logger import log
+@@ -35,6 +37,14 @@ from lib.Logger import log
  
  DEFAULT_ONNX_THREADS = min(4, max(1, (os.cpu_count() or 1) // 2))
  SETTINGS_SCHEMA_VERSION = 1
 +MODEL_NAME = "supertonic-3"
 +OUTPUT_RATE = 24_000
++DEFAULT_QUALITY_STEPS = 8
++MAX_QUALITY_STEPS = 12
 +VOICES = {
 +    "M1": "Alex", "M2": "James", "M3": "Robert", "M4": "Sam", "M5": "Daniel",
 +    "F1": "Sarah", "F2": "Lily", "F3": "Jessica", "F4": "Olivia", "F5": "Emily",
@@ -149,11 +159,20 @@ index a618c95f..48fcf0ab 100644
  
  
  def _migrate_settings(settings: dict[str, Any], from_version: int) -> None:
-@@ -78,127 +86,51 @@ class SupertonicTTSModel(TTSModel):
+@@ -71,6 +81,7 @@ class SupertonicTTSModel(TTSModel):
+         speed: float = 1.05,
+         language: str = "en",
+         onnx_threads: int = DEFAULT_ONNX_THREADS,
++        quality_steps: int = DEFAULT_QUALITY_STEPS,
+     ):
+         super().__init__("supertonic-tts")
+         self.model_dir = model_dir
+@@ -78,127 +89,52 @@ class SupertonicTTSModel(TTSModel):
          self.speed = speed
          self.language = language
          self.onnx_threads = max(1, int(onnx_threads))
 -        self._tts_engine: Optional[TextToSpeech] = None
++        self.quality_steps = min(MAX_QUALITY_STEPS, max(1, quality_steps))
 +        self._tts_engine: TTS | None = None
          self._voices: dict[str, Style] = {}
 -        self._onnx_dir: Optional[str] = None
@@ -194,17 +213,6 @@ index a618c95f..48fcf0ab 100644
 -                raise FileNotFoundError(
 -                    f"Could not find a valid Supertonic ONNX directory in {onnx_dir_candidates}. "
 -                    "Expected duration_predictor.onnx, text_encoder.onnx, vector_estimator.onnx, vocoder.onnx, tts.json, unicode_indexer.json"
--                )
--
--            voice_dir_candidates = [
--                os.path.join(self.model_dir, "voice_styles"),
--                os.path.join(self.model_dir, "voices"),
--            ]
--            voice_dir = next((d for d in voice_dir_candidates if os.path.isdir(d)), None)
--            if voice_dir is None:
--                raise FileNotFoundError(
--                    f"Could not find voice styles directory in {voice_dir_candidates}. "
--                    "Expected model/voice_styles or model/voices"
 +        with self._model_lock:
 +            if self._tts_engine is None:
 +                log("info", f"Loading Supertonic 3 models from {self.model_dir} (CPU)")
@@ -215,6 +223,17 @@ index a618c95f..48fcf0ab 100644
 +                    intra_op_num_threads=self.onnx_threads,
                  )
  
+-            voice_dir_candidates = [
+-                os.path.join(self.model_dir, "voice_styles"),
+-                os.path.join(self.model_dir, "voices"),
+-            ]
+-            voice_dir = next((d for d in voice_dir_candidates if os.path.isdir(d)), None)
+-            if voice_dir is None:
+-                raise FileNotFoundError(
+-                    f"Could not find voice styles directory in {voice_dir_candidates}. "
+-                    "Expected model/voice_styles or model/voices"
+-                )
+-
 -            self._onnx_dir = onnx_dir
 -            self._voice_dir = voice_dir
 -
@@ -279,20 +298,20 @@ index a618c95f..48fcf0ab 100644
 -            raise FileNotFoundError(
 -                f"No voice style JSON found. Tried: {', '.join(_voice_path_for(c) for c in candidates)}"
 -            )
--
--        if resolved_name in self._voices:
--            return self._voices[resolved_name]
 +        def resolve(name: str) -> str:
 +            name = (name or "").strip().removesuffix(".json")
 +            return aliases.get(name.casefold(), name.upper())
  
--        if requested and resolved_name.lower() != requested.lower():
--            log('info', f"Using voice '{resolved_name}' (requested '{requested}')")
+-        if resolved_name in self._voices:
+-            return self._voices[resolved_name]
 +        requested = resolve(voice_name)
 +        preset = requested if requested in VOICES else resolve(self.voice)
 +        if preset not in VOICES:
 +            preset = "M1"
  
+-        if requested and resolved_name.lower() != requested.lower():
+-            log('info', f"Using voice '{resolved_name}' (requested '{requested}')")
+-
 -        style = load_voice_style([resolved_path], verbose=False)
 -        self._voices[resolved_name] = style
 -        return style
@@ -305,7 +324,7 @@ index a618c95f..48fcf0ab 100644
  
      def _normalize_numbers(self, text: str, lang: str) -> str:
          """Convert standalone numeric tokens to localized words when possible.
-@@ -219,10 +151,11 @@ class SupertonicTTSModel(TTSModel):
+@@ -219,10 +155,11 @@ class SupertonicTTSModel(TTSModel):
              "es": "es",
              "pt": "pt",
              "fr": "fr",
@@ -319,7 +338,7 @@ index a618c95f..48fcf0ab 100644
  
          # Match standalone numeric tokens (no adjacent letters/underscore).
          number_pattern = re.compile(r"(?<![\w])([+-]?\d+(?:[\.,]\d+)*)(?![\w])")
-@@ -230,7 +163,10 @@ class SupertonicTTSModel(TTSModel):
+@@ -230,7 +167,10 @@ class SupertonicTTSModel(TTSModel):
          def _parse_number_token(token: str) -> int | float | None:
              raw = token.replace(" ", "")
  
@@ -331,7 +350,7 @@ index a618c95f..48fcf0ab 100644
                  # Treat ',' as decimal separator; drop '.' thousand separators.
                  raw = raw.replace(".", "")
                  raw = raw.replace(",", ".")
-@@ -272,63 +208,35 @@ class SupertonicTTSModel(TTSModel):
+@@ -272,63 +212,37 @@ class SupertonicTTSModel(TTSModel):
  
      @override
      def synthesize(self, text: str, voice: str) -> Iterable[bytes]:
@@ -368,7 +387,9 @@ index a618c95f..48fcf0ab 100644
 -        for i, chunk in enumerate(text_list):
 -            wav, dur_onnx = self._tts_engine._infer([chunk], [lang], style, total_step, self.speed)
 +        for index, text_chunk in enumerate(chunk_text(text, max_length)):
-+            audio, duration = engine.synthesize(text_chunk, style, total_steps=8, speed=speed, lang=lang)
++            audio, duration = engine.synthesize(
++                text_chunk, style, total_steps=self.quality_steps, speed=speed, lang=lang,
++            )
 +            samples = audio[0, :round(duration[0].item() * engine.sample_rate)]
 +            if engine.sample_rate != OUTPUT_RATE:
 +                samples = samplerate.resample(samples, OUTPUT_RATE / engine.sample_rate, "sinc_fastest")
@@ -416,7 +437,7 @@ index a618c95f..48fcf0ab 100644
  
  class SupertonicPlugin(PluginBase):
      """
-@@ -340,9 +248,7 @@ class SupertonicPlugin(PluginBase):
+@@ -340,9 +254,7 @@ class SupertonicPlugin(PluginBase):
      def __init__(self, plugin_manifest: PluginManifest):
          super().__init__(plugin_manifest)
  
@@ -427,7 +448,7 @@ index a618c95f..48fcf0ab 100644
          language_select_options = self._build_language_select_options()
          
          self.settings_config = PluginSettings(
-@@ -373,7 +279,7 @@ class SupertonicPlugin(PluginBase):
+@@ -373,7 +285,7 @@ class SupertonicPlugin(PluginBase):
              ModelProviderDefinition(
                  kind='tts',
                  id='supertonic-tts',
@@ -436,7 +457,25 @@ index a618c95f..48fcf0ab 100644
                  settings_config=[
                      SettingsGrid(
                          key='settings',
-@@ -439,9 +345,10 @@ class SupertonicPlugin(PluginBase):
+@@ -410,6 +322,17 @@ class SupertonicPlugin(PluginBase):
+                                 max_value=max(1, os.cpu_count() or 1),
+                                 step=1,
+                             ),
++                            NumericalSetting(
++                                key='quality_steps',
++                                label='Quality Steps',
++                                type='number',
++                                readonly=False,
++                                placeholder=str(DEFAULT_QUALITY_STEPS),
++                                default_value=DEFAULT_QUALITY_STEPS,
++                                min_value=1,
++                                max_value=MAX_QUALITY_STEPS,
++                                step=1,
++                            ),
+                             NumericalSetting(
+                                 key='speed',
+                                 label='Speed',
+@@ -439,9 +362,10 @@ class SupertonicPlugin(PluginBase):
              "es": "Spanish (es)",
              "pt": "Portuguese (pt)",
              "fr": "French (fr)",
@@ -448,7 +487,7 @@ index a618c95f..48fcf0ab 100644
              options.append(
                  {
                      "key": lang,
-@@ -452,41 +359,11 @@ class SupertonicPlugin(PluginBase):
+@@ -452,41 +376,11 @@ class SupertonicPlugin(PluginBase):
              )
          return options
  
@@ -494,7 +533,7 @@ index a618c95f..48fcf0ab 100644
  
      @override
      def create_model(self, provider_id: str, settings: dict[str, Any]) -> TTSModel:
-@@ -495,11 +372,11 @@ class SupertonicPlugin(PluginBase):
+@@ -495,14 +389,23 @@ class SupertonicPlugin(PluginBase):
          if provider_id == 'supertonic-tts':
              _apply_pending_migrations(settings)
              plugin_dir = os.path.dirname(os.path.abspath(__file__))
@@ -507,8 +546,21 @@ index a618c95f..48fcf0ab 100644
 +            speed = float(settings.get('speed', 1.05))
              onnx_threads = int(settings.get('onnx_threads', DEFAULT_ONNX_THREADS))
              
-             return SupertonicTTSModel(model_dir=model_dir, voice=voice, speed=speed, language=language, onnx_threads=onnx_threads)
-@@ -512,7 +389,7 @@ if __name__ == "__main__":
+-            return SupertonicTTSModel(model_dir=model_dir, voice=voice, speed=speed, language=language, onnx_threads=onnx_threads)
++            saved_quality_steps = settings.get('quality_steps')
++            quality_steps = DEFAULT_QUALITY_STEPS if saved_quality_steps is None else int(saved_quality_steps)
++            return SupertonicTTSModel(
++                model_dir=model_dir,
++                voice=voice,
++                speed=speed,
++                language=language,
++                onnx_threads=onnx_threads,
++                quality_steps=quality_steps,
++            )
+             
+         raise ValueError(f'Unknown Supertonic provider: {provider_id}')
+ 
+@@ -512,7 +415,7 @@ if __name__ == "__main__":
      sys.path.append(os.path.dirname(os.path.abspath(__file__)) + "deps")
      plugin_manifest = PluginManifest(
          name="Supertonic TTS Plugin",
@@ -518,7 +570,7 @@ index a618c95f..48fcf0ab 100644
          description="Supertonic TTS Plugin for COVAS:NEXT"
      )
 diff --git a/manifest.json b/manifest.json
-index 104d7892..f2b9de37 100644
+index 104d789..f2b9de3 100644
 --- a/manifest.json
 +++ b/manifest.json
 @@ -1,9 +1,9 @@
@@ -534,7 +586,7 @@ index 104d7892..f2b9de37 100644
      "entrypoint": "cn-plugin-supertonic-tts.py"
  }
 diff --git a/pack.ps1 b/pack.ps1
-index 41faf588..266e7c25 100644
+index 41faf58..266e7c2 100644
 --- a/pack.ps1
 +++ b/pack.ps1
 @@ -1,45 +1,25 @@
@@ -608,7 +660,7 @@ index 41faf588..266e7c25 100644
 -Compress-Archive @compress
 \ No newline at end of file
 diff --git a/pack.sh b/pack.sh
-index 9bca4527..57b5bd96 100755
+index 9bca452..57b5bd9 100755
 --- a/pack.sh
 +++ b/pack.sh
 @@ -1,48 +1,11 @@
@@ -670,7 +722,7 @@ index 9bca4527..57b5bd96 100755
 +zip -r -9 dist/cn-plugin-supertonic-tts.zip \
 +    cn-plugin-supertonic-tts.py requirements.txt manifest.json __init__.py deps model/supertonic-3
 diff --git a/requirements.txt b/requirements.txt
-index 5562189b..b9b94c78 100644
+index 5562189..b9b94c7 100644
 --- a/requirements.txt
 +++ b/requirements.txt
 @@ -1,4 +1,4 @@
@@ -681,7 +733,7 @@ index 5562189b..b9b94c78 100644
  num2words
 diff --git a/scripts/download_supertonic2_models.ps1 b/scripts/download_supertonic2_models.ps1
 deleted file mode 100644
-index 85464f74..00000000
+index 85464f7..0000000
 --- a/scripts/download_supertonic2_models.ps1
 +++ /dev/null
 @@ -1,48 +0,0 @@
@@ -735,7 +787,7 @@ index 85464f74..00000000
 -Write-Host "Done."
 diff --git a/scripts/download_supertonic2_models.sh b/scripts/download_supertonic2_models.sh
 deleted file mode 100755
-index 040f2af5..00000000
+index 040f2af..0000000
 --- a/scripts/download_supertonic2_models.sh
 +++ /dev/null
 @@ -1,53 +0,0 @@
@@ -794,7 +846,7 @@ index 040f2af5..00000000
 -echo "Done."
 diff --git a/scripts/download_supertonic3_models.py b/scripts/download_supertonic3_models.py
 new file mode 100644
-index 00000000..2fba09dd
+index 0000000..2fba09d
 --- /dev/null
 +++ b/scripts/download_supertonic3_models.py
 @@ -0,0 +1,41 @@
@@ -841,10 +893,10 @@ index 00000000..2fba09dd
 +    download_models(Path(__file__).resolve().parent.parent / "model" / "supertonic-3")
 diff --git a/vendor/__init__.py b/vendor/__init__.py
 deleted file mode 100644
-index e69de29b..00000000
+index e69de29..0000000
 diff --git a/vendor/supertone_supertonic_py/LICENSE b/vendor/supertone_supertonic_py/LICENSE
 deleted file mode 100644
-index 943171bd..00000000
+index 943171b..0000000
 --- a/vendor/supertone_supertonic_py/LICENSE
 +++ /dev/null
 @@ -1,21 +0,0 @@
@@ -872,7 +924,7 @@ index 943171bd..00000000
 \ No newline at end of file
 diff --git a/vendor/supertone_supertonic_py/__init__.py b/vendor/supertone_supertonic_py/__init__.py
 deleted file mode 100644
-index 952a806f..00000000
+index 952a806..0000000
 --- a/vendor/supertone_supertonic_py/__init__.py
 +++ /dev/null
 @@ -1,4 +0,0 @@
@@ -882,7 +934,7 @@ index 952a806f..00000000
 -"""
 diff --git a/vendor/supertone_supertonic_py/helper.py b/vendor/supertone_supertonic_py/helper.py
 deleted file mode 100644
-index 6ad6febb..00000000
+index 6ad6feb..0000000
 --- a/vendor/supertone_supertonic_py/helper.py
 +++ /dev/null
 @@ -1,433 +0,0 @@
@@ -1320,5 +1372,5 @@ index 6ad6febb..00000000
 -
 -    return chunks
 -- 
-2.56.1
+2.45.1.windows.1
 
